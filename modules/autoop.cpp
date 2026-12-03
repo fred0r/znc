@@ -60,9 +60,9 @@ class CAutoOpUser {
     const CString& GetUsername() const { return m_sUsername; }
     const CString& GetUserKey() const { return m_sUserKey; }
 
-    bool ChannelMatches(const CString& sChan) const {
+    bool ChannelMatchesLower(const CString& sLowerChan) const {
         for (const CString& s : m_ssChans) {
-            if (sChan.AsLower().WildCmp(s, CString::CaseInsensitive)) {
+            if (sLowerChan.WildCmp(s, CString::CaseSensitive)) {
                 return true;
             }
         }
@@ -70,13 +70,21 @@ class CAutoOpUser {
         return false;
     }
 
-    bool HostMatches(const CString& sHostmask) {
-        for (const CString& s : m_ssHostmasks) {
-            if (sHostmask.WildCmp(s, CString::CaseInsensitive)) {
+    bool ChannelMatches(const CString& sChan) const {
+        return ChannelMatchesLower(sChan.AsLower());
+    }
+
+    bool HostMatchesLower(const CString& sLowerHostmask) const {
+        for (const CString& s : m_ssHostmasksLower) {
+            if (sLowerHostmask.WildCmp(s, CString::CaseSensitive)) {
                 return true;
             }
         }
         return false;
+    }
+
+    bool HostMatches(const CString& sHostmask) const {
+        return HostMatchesLower(sHostmask.AsLower());
     }
 
     CString GetHostmasks() const {
@@ -94,6 +102,7 @@ class CAutoOpUser {
         for (const CString& s : vsHostmasks) {
             m_ssHostmasks.erase(s);
         }
+        RebuildLowerHostmasks();
 
         return m_ssHostmasks.empty();
     }
@@ -103,7 +112,7 @@ class CAutoOpUser {
         sHostmasks.Split(",", vsHostmasks);
 
         for (const CString& s : vsHostmasks) {
-            m_ssHostmasks.insert(s);
+            AddHostmask(s);
         }
     }
 
@@ -132,19 +141,39 @@ class CAutoOpUser {
 
     bool FromString(const CString& sLine) {
         m_sUsername = sLine.Token(0, false, "\t");
+        m_ssHostmasks.clear();
+        m_ssHostmasksLower.clear();
+        m_ssChans.clear();
         // Trim because there was a bug which caused spaces in the hostname
-        sLine.Token(1, false, "\t").Trim_n().Split(",", m_ssHostmasks);
+        VCString vsHostmasks;
+        sLine.Token(1, false, "\t").Trim_n().Split(",", vsHostmasks);
+        for (const CString& s : vsHostmasks) {
+            AddHostmask(s);
+        }
         m_sUserKey = sLine.Token(2, false, "\t");
-        sLine.Token(3, false, "\t").Split(" ", m_ssChans);
+        AddChans(sLine.Token(3, false, "\t"));
 
         return !m_sUserKey.empty();
     }
 
   private:
+    void AddHostmask(const CString& sHostmask) {
+        m_ssHostmasks.insert(sHostmask);
+        m_ssHostmasksLower.insert(sHostmask.AsLower());
+    }
+
+    void RebuildLowerHostmasks() {
+        m_ssHostmasksLower.clear();
+        for (const CString& s : m_ssHostmasks) {
+            m_ssHostmasksLower.insert(s.AsLower());
+        }
+    }
+
   protected:
     CString m_sUsername;
     CString m_sUserKey;
     set<CString> m_ssHostmasks;
+    set<CString> m_ssHostmasksLower;
     set<CString> m_ssChans;
 };
 
@@ -188,6 +217,10 @@ class CAutoOpMod : public CModule {
             } else {
                 m_msUsers[pUser->GetUsername().AsLower()] = pUser;
             }
+        }
+
+        if (GetNetwork()->IsIRCConnected()) {
+            CheckAllChannels();
         }
 
         return true;
@@ -246,13 +279,7 @@ class CAutoOpMod : public CModule {
     void OnOp2(const CNick* pOpNick, const CNick& Nick, CChan& Channel,
                bool bNoChange) override {
         if (Nick.GetNick() == GetNetwork()->GetIRCNick().GetNick()) {
-            const map<CString, CNick>& msNicks = Channel.GetNicks();
-
-            for (const auto& it : msNicks) {
-                if (!it.second.HasPerm(CChan::Op)) {
-                    CheckAutoOp(it.second, Channel);
-                }
-            }
+            CheckChannel(Channel);
         }
     }
 
@@ -348,6 +375,7 @@ class CAutoOpMod : public CModule {
 
         pUser->AddChans(sChans);
         PutModule(t_f("Channel(s) added to user {1}")(pUser->GetUsername()));
+        CheckChannelsForUser(*pUser);
         SetNV(pUser->GetUsername(), pUser->ToString());
     }
 
@@ -391,6 +419,7 @@ class CAutoOpMod : public CModule {
 
         pUser->AddHostmasks(sHostmasks);
         PutModule(t_f("Hostmasks(s) added to user {1}")(pUser->GetUsername()));
+        CheckChannelsForUser(*pUser);
         SetNV(pUser->GetUsername(), pUser->ToString());
     }
 
@@ -430,13 +459,14 @@ class CAutoOpMod : public CModule {
         return (it != m_msUsers.end()) ? it->second : nullptr;
     }
 
-    CAutoOpUser* FindUserByHost(const CString& sHostmask,
-                                const CString& sChannel = "") {
+    CAutoOpUser* FindUserByHostLower(const CString& sLowerHostmask,
+                                     const CString& sLowerChannel = "") {
         for (const auto& it : m_msUsers) {
             CAutoOpUser* pUser = it.second;
 
-            if (pUser->HostMatches(sHostmask) &&
-                (sChannel.empty() || pUser->ChannelMatches(sChannel))) {
+            if (pUser->HostMatchesLower(sLowerHostmask) &&
+                (sLowerChannel.empty() ||
+                 pUser->ChannelMatchesLower(sLowerChannel))) {
                 return pUser;
             }
         }
@@ -444,9 +474,20 @@ class CAutoOpMod : public CModule {
         return nullptr;
     }
 
+    CAutoOpUser* FindUserByHost(const CString& sHostmask,
+                                const CString& sChannel = "") {
+        return FindUserByHostLower(sHostmask.AsLower(), sChannel.AsLower());
+    }
+
     bool CheckAutoOp(const CNick& Nick, CChan& Channel) {
-        CAutoOpUser* pUser =
-            FindUserByHost(Nick.GetHostMask(), Channel.GetName());
+        return CheckAutoOp(Nick, Channel, Nick.GetHostMask().AsLower(),
+                           Channel.GetName().AsLower());
+    }
+
+    bool CheckAutoOp(const CNick& Nick, CChan& Channel,
+                     const CString& sLowerHostmask,
+                     const CString& sLowerChannel) {
+        CAutoOpUser* pUser = FindUserByHostLower(sLowerHostmask, sLowerChannel);
 
         if (!pUser) {
             return false;
@@ -489,6 +530,7 @@ class CAutoOpMod : public CModule {
         CAutoOpUser* pUser = new CAutoOpUser(sUser, sKey, sHosts, sChans);
         m_msUsers[sUser.AsLower()] = pUser;
         PutModule(t_f("User {1} added with hostmask(s) {2}")(sUser, sHosts));
+        CheckChannelsForUser(*pUser);
         return pUser;
     }
 
@@ -497,13 +539,14 @@ class CAutoOpMod : public CModule {
         bool bValid = false;
         bool bMatchedHost = false;
         CAutoOpUser* pUser = nullptr;
+        const CString sHostLower = Nick.GetHostMask().AsLower();
 
         for (const auto& it : m_msUsers) {
             pUser = it.second;
 
             // First verify that the person who challenged us matches a user's
             // host
-            if (pUser->HostMatches(Nick.GetHostMask())) {
+            if (pUser->HostMatchesLower(sHostLower)) {
                 const vector<CChan*>& Chans = GetNetwork()->GetChans();
                 bMatchedHost = true;
 
@@ -514,7 +557,8 @@ class CAutoOpMod : public CModule {
 
                     if (pNick) {
                         if (pNick->HasPerm(CChan::Op) &&
-                            pUser->ChannelMatches(pChan->GetName())) {
+                            pUser->ChannelMatchesLower(
+                                pChan->GetName().AsLower())) {
                             bValid = true;
                             break;
                         }
@@ -575,9 +619,10 @@ class CAutoOpMod : public CModule {
 
         CString sChallenge = itQueue->second;
         m_msQueue.erase(itQueue);
+        const CString sHostLower = Nick.GetHostMask().AsLower();
 
         for (const auto& it : m_msUsers) {
-            if (it.second->HostMatches(Nick.GetHostMask())) {
+            if (it.second->HostMatchesLower(sHostLower)) {
                 if (sResponse ==
                     CString(it.second->GetUserKey() + "::" + sChallenge)
                         .MD5()) {
@@ -597,6 +642,33 @@ class CAutoOpMod : public CModule {
             t_f("WARNING! [{1}] sent a response but did not match any defined "
                 "users.")(Nick.GetHostMask()));
         return false;
+    }
+
+    void CheckChannel(CChan& Channel) {
+        const CString sChanLower = Channel.GetName().AsLower();
+        for (const auto& it : Channel.GetNicks()) {
+            if (!it.second.HasPerm(CChan::Op)) {
+                CheckAutoOp(it.second, Channel,
+                            it.second.GetHostMask().AsLower(), sChanLower);
+            }
+        }
+    }
+
+    void CheckAllChannels() {
+        for (CChan* pChan : GetNetwork()->GetChans()) {
+            if (pChan->HasPerm(CChan::Op)) {
+                CheckChannel(*pChan);
+            }
+        }
+    }
+
+    void CheckChannelsForUser(const CAutoOpUser& User) {
+        for (CChan* pChan : GetNetwork()->GetChans()) {
+            if (pChan->HasPerm(CChan::Op) &&
+                User.ChannelMatchesLower(pChan->GetName().AsLower())) {
+                CheckChannel(*pChan);
+            }
+        }
     }
 
     void ProcessQueue() {
@@ -629,7 +701,7 @@ class CAutoOpMod : public CModule {
 
         for (CChan* pChan : Chans) {
             if (pChan->HasPerm(CChan::Op) &&
-                User.ChannelMatches(pChan->GetName())) {
+                User.ChannelMatchesLower(pChan->GetName().AsLower())) {
                 const CNick* pNick = pChan->FindNick(Nick.GetNick());
 
                 if (pNick && !pNick->HasPerm(CChan::Op)) {
